@@ -28,6 +28,8 @@ from network.protocol import (
     recv_message
 )
 
+from network import auth
+
 
 # ---------------------------------------------------------
 # Cryptography imports
@@ -71,21 +73,34 @@ RESPONSE_AAD = (
     b"PQC-Secure-File-Transfer-Server-Response"
 )
 
+# --- ML-DSA authentication ---------------------------------
+
+KEYS_DIR = PROJECT_ROOT / "keys"
+
+# keys/server.pk and keys/server.sk
+SERVER_IDENTITY = "server"
+
+# Public keys (*.pk) of clients allowed to upload.
+AUTHORIZED_DIR = PROJECT_ROOT / "authorized_clients"
+
 
 # ---------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------
 
-def derive_aes_key(shared_secret: bytes) -> bytes:
+def derive_aes_key(shared_secret: bytes, transcript: bytes) -> bytes:
     """
     Convert the ML-KEM shared secret into
     a 256-bit AES key using HKDF-SHA256.
+
+    The salt is the hash of the signed handshake transcript,
+    so the key is bound to the authenticated handshake.
     """
 
     hkdf = HKDF(
         algorithm=hashes.SHA256(),
         length=AES_KEY_SIZE,
-        salt=None,
+        salt=hashlib.sha256(transcript).digest(),
         info=b"PQC-Secure-File-Transfer",
     )
 
@@ -311,6 +326,59 @@ def start_server(
     )
 
     # -----------------------------------------------------
+    # Load ML-DSA identity + authorized client keys
+    # -----------------------------------------------------
+
+    try:
+
+        (
+            server_sig_pk,
+            server_sig_sk
+        ) = auth.load_identity(
+            str(KEYS_DIR),
+            SERVER_IDENTITY
+        )
+
+    except FileNotFoundError as error:
+
+        raise FileNotFoundError(
+            f"Missing ML-DSA server key: {error.filename}. "
+            f"Run 'python keytool.py server' first "
+            f"(see INTEGRATION.md)."
+        ) from error
+
+    authorized_clients = (
+        auth.load_authorized_clients(
+            str(AUTHORIZED_DIR)
+        )
+    )
+
+    if not authorized_clients:
+
+        raise FileNotFoundError(
+            f"No authorized client keys found in "
+            f"{AUTHORIZED_DIR}. Copy each client's "
+            f".pk file there (see INTEGRATION.md)."
+        )
+
+    print(
+        f"[+] ML-DSA parameter set: "
+        f"{auth.DSA.p.name}"
+    )
+
+    print(
+        f"[+] Server key fingerprint: "
+        f"{auth.fingerprint(server_sig_pk)}"
+    )
+
+    print(
+        f"[+] Authorized clients: "
+        f"{len(authorized_clients)}"
+    )
+
+    print()
+
+    # -----------------------------------------------------
     # Create TCP server
     # -----------------------------------------------------
 
@@ -385,19 +453,33 @@ def start_server(
                 # =============================================
 
                 print(
-                    "[1/6] Receiving ML-KEM public key..."
+                    "[1/8] Receiving client hello (public key + nonce)..."
                 )
 
-                public_key = recv_message(
+                client_hello = recv_message(
                     connection,
-                    max_size=kem.ek_size
+                    max_size=(
+                        auth.NONCE_LEN
+                        + kem.ek_size
+                    )
                 )
 
-                if len(public_key) != kem.ek_size:
+                if (
+                    len(client_hello)
+                    != auth.NONCE_LEN + kem.ek_size
+                ):
 
                     raise ValueError(
-                        "Invalid ML-KEM public key size"
+                        "Invalid client hello size"
                     )
+
+                client_nonce = client_hello[
+                    :auth.NONCE_LEN
+                ]
+
+                public_key = client_hello[
+                    auth.NONCE_LEN:
+                ]
 
                 print(
                     f"      Received "
@@ -409,7 +491,7 @@ def start_server(
                 # =============================================
 
                 print(
-                    "[2/6] Performing ML-KEM encapsulation..."
+                    "[2/8] Performing ML-KEM encapsulation + signing server hello..."
                 )
 
                 (
@@ -436,10 +518,35 @@ def start_server(
                     f"{len(shared_secret_server)} bytes"
                 )
 
+                server_nonce = auth.new_nonce()
+
+                transcript = auth.build_transcript(
+                    client_nonce,
+                    server_nonce,
+                    public_key,
+                    ciphertext,
+                    server_sig_pk
+                )
+
+                server_signature = (
+                    auth.sign_server_hello(
+                        server_sig_sk,
+                        transcript
+                    )
+                )
+
                 send_message(
                     connection,
-                    ciphertext,
-                    max_size=kem.ct_size
+                    (
+                        server_nonce
+                        + ciphertext
+                        + server_signature
+                    ),
+                    max_size=(
+                        auth.NONCE_LEN
+                        + kem.ct_size
+                        + auth.DSA.p.sig_len
+                    )
                 )
 
                 print(
@@ -451,11 +558,12 @@ def start_server(
                 # =============================================
 
                 print(
-                    "[3/6] Deriving AES-256 key with HKDF..."
+                    "[3/8] Deriving AES-256 key with HKDF..."
                 )
 
                 aes_key = derive_aes_key(
-                    shared_secret_server
+                    shared_secret_server,
+                    transcript
                 )
 
                 print(
@@ -463,11 +571,81 @@ def start_server(
                 )
 
                 # =============================================
+                # 4. AUTHENTICATE CLIENT (ML-DSA)
+                # =============================================
+                #
+                # Checked BEFORE any file data is accepted.
+
+                print(
+                    "[4/8] Authenticating client..."
+                )
+
+                auth_blob = auth.unseal(
+                    aes_key,
+                    recv_message(
+                        connection,
+                        max_size=auth.CLIENT_AUTH_MSG_SIZE
+                    ),
+                    auth.aad(
+                        auth.AAD_CLIENT_AUTH,
+                        transcript
+                    )
+                )
+
+                if (
+                    len(auth_blob)
+                    != auth.DSA.p.pk_len
+                    + auth.DSA.p.sig_len
+                ):
+
+                    raise ValueError(
+                        "Client authentication failed"
+                    )
+
+                client_sig_pk = auth_blob[
+                    :auth.DSA.p.pk_len
+                ]
+
+                client_auth_sig = auth_blob[
+                    auth.DSA.p.pk_len:
+                ]
+
+                if not auth.verify_client_auth(
+                    authorized_clients,
+                    client_sig_pk,
+                    transcript,
+                    client_auth_sig
+                ):
+
+                    raise ValueError(
+                        "Client authentication failed"
+                    )
+
+                client_fingerprint = (
+                    auth.fingerprint(
+                        client_sig_pk
+                    )
+                )
+
+                print(
+                    f"      Client authenticated: "
+                    f"{client_fingerprint[:16]}..."
+                )
+
+                send_secure_json(
+                    connection,
+                    aes_key,
+                    {
+                        "status": "AUTH_OK"
+                    }
+                )
+
+                # =============================================
                 # 4. RECEIVE METADATA
                 # =============================================
 
                 print(
-                    "[4/6] Receiving file metadata..."
+                    "[5/8] Receiving file metadata..."
                 )
 
                 metadata_bytes = recv_message(
@@ -606,7 +784,7 @@ def start_server(
                 # =============================================
 
                 print(
-                    "[5/6] Receiving encrypted file..."
+                    "[6/8] Receiving encrypted file..."
                 )
 
                 encrypted_data = recv_message(
@@ -628,6 +806,27 @@ def start_server(
                     f"      Received: "
                     f"{len(encrypted_data)} bytes"
                 )
+
+                file_signature = auth.unseal(
+                    aes_key,
+                    recv_message(
+                        connection,
+                        max_size=auth.FILE_SIG_MSG_SIZE
+                    ),
+                    auth.aad(
+                        auth.AAD_FILE_SIG,
+                        transcript
+                    )
+                )
+
+                if (
+                    len(file_signature)
+                    != auth.DSA.p.sig_len
+                ):
+
+                    raise ValueError(
+                        "Invalid file signature size"
+                    )
 
                 print(
                     "      Decrypting using AES-256-GCM..."
@@ -658,7 +857,7 @@ def start_server(
                 # =============================================
 
                 print(
-                    "[6/6] Verifying SHA-256..."
+                    "[7/8] Verifying SHA-256..."
                 )
 
                 if (
@@ -706,6 +905,43 @@ def start_server(
                     actual_digest.hex()
                 )
 
+                # =============================================
+                # 8. VERIFY FILE SIGNATURE (HashML-DSA)
+                # =============================================
+                #
+                # Nothing is written to disk unless the file
+                # was signed by an authorized client.
+
+                print(
+                    "[8/8] Verifying ML-DSA file signature..."
+                )
+
+                file_hasher = auth.new_file_hasher(
+                    filename
+                )
+
+                file_hasher.update(
+                    decrypted_data
+                )
+
+                file_digest_512 = (
+                    file_hasher.digest()
+                )
+
+                if not auth.verify_file_digest(
+                    client_sig_pk,
+                    file_digest_512,
+                    file_signature
+                ):
+
+                    raise ValueError(
+                        "File signature verification failed"
+                    )
+
+                print(
+                    "      File signature valid."
+                )
+
                 output_path = (
                     RECEIVED_DIR
                     / filename
@@ -748,6 +984,30 @@ def start_server(
                         "Could not find an available filename"
                     )
 
+                # Keep the signature next to the file so the
+                # file can be re-verified later, offline.
+                sidecar_path = output_path.with_name(
+                    output_path.name + ".sig.json"
+                )
+
+                sidecar_path.write_text(
+                    json.dumps(
+                        {
+                            "signed_filename": filename,
+                            "sha512": file_digest_512.hex(),
+                            "algorithm": (
+                                f"HashML-DSA {auth.DSA.p.name} "
+                                f"with SHA-512"
+                            ),
+                            "context": auth.CTX_FILE.decode(),
+                            "client_fingerprint": client_fingerprint,
+                            "signature": file_signature.hex()
+                        },
+                        indent=2
+                    ),
+                    encoding="utf-8"
+                )
+
                 print()
                 print("=" * 60)
                 print(
@@ -772,6 +1032,13 @@ def start_server(
 
                 print("=" * 60)
 
+                receipt_signature = auth.sign_receipt(
+                    server_sig_sk,
+                    transcript,
+                    file_digest_512,
+                    b"SUCCESS"
+                )
+
                 result = {
                     "status": "SUCCESS",
                     "message":
@@ -781,7 +1048,9 @@ def start_server(
                     "size":
                         len(decrypted_data),
                     "sha256":
-                        actual_hash
+                        actual_hash,
+                    "receipt_signature":
+                        receipt_signature.hex()
                 }
 
                 # The response is itself encrypted and
