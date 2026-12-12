@@ -1,10 +1,28 @@
+"""
+mldsa.py  --  ML-DSA (FIPS 204, formerly CRYSTALS-Dilithium) from scratch.
+
+Implements the full standard, not a toy:
+  * ML-DSA-44 / ML-DSA-65 / ML-DSA-87 parameter sets
+  * KeyGen, Sign (hedged or deterministic), Verify          (Algorithms 1-3)
+  * Internal variants (KeyGen_internal / Sign_internal / Verify_internal)
+  * Context strings, and pre-hash variant HashML-DSA
+  * Bit-exact key / signature encodings (pkEncode, skEncode, sigEncode, hints)
+  * NTT over Z_q[X]/(X^256+1), rejection samplers, Power2Round, Decompose,
+    MakeHint / UseHint, SampleInBall, ExpandA / ExpandS / ExpandMask
+
+Only dependency: Python stdlib (hashlib, os, hmac).
+
+NOTE: pure Python => NOT constant time. Fine for a project/demo, not for
+production secrets.
+"""
+
 import hashlib
 import hmac
 import os
 from dataclasses import dataclass
 
 # --------------------------------------------------------------------------
-# Global constants
+# Global constants (FIPS 204, Table 1)
 # --------------------------------------------------------------------------
 Q = 8380417            # prime modulus  q = 2^23 - 2^13 + 1
 N = 256                # polynomial degree
@@ -83,7 +101,7 @@ def _inf_norm(vec) -> int:
 
 
 # --------------------------------------------------------------------------
-# NTT 
+# NTT  (Algorithms 41 / 42)
 # --------------------------------------------------------------------------
 def _bitrev8(x: int) -> int:
     return int(format(x, "08b")[::-1], 2)
@@ -144,7 +162,7 @@ def _mat_vec_ntt(Ah, vh):
 
 
 # --------------------------------------------------------------------------
-# Rounding / hints
+# Rounding / hints  (Algorithms 35-40)
 # --------------------------------------------------------------------------
 def _power2round(r):
     r %= Q
@@ -182,7 +200,7 @@ def _use_hint(h, r, gamma2):
 
 
 # --------------------------------------------------------------------------
-# Bit packing
+# Bit packing  (Algorithms 16-19)
 # --------------------------------------------------------------------------
 def _pack(vals, bits):
     acc = 0
@@ -213,7 +231,7 @@ def _bit_unpack(data, a, b):
 
 
 # --------------------------------------------------------------------------
-# Hint encoding 
+# Hint encoding (Algorithms 20 / 21)
 # --------------------------------------------------------------------------
 def _hint_bit_pack(h, omega):
     y = [0] * (omega + len(h))
@@ -246,7 +264,7 @@ def _hint_bit_unpack(y, k, omega):
 
 
 # --------------------------------------------------------------------------
-# Samplers
+# Samplers  (Algorithms 29-34)
 # --------------------------------------------------------------------------
 def _sample_in_ball(seed, tau):
     x = _XOF(hashlib.shake_256, seed)
@@ -319,6 +337,11 @@ def _expand_mask(rho2, kappa, l, gamma1):
 # --------------------------------------------------------------------------
 # The scheme
 # --------------------------------------------------------------------------
+def _der_oid(last: int) -> bytes:
+    """DER encoding of the NIST hash OID 2.16.840.1.101.3.4.2.<last>."""
+    return bytes.fromhex("06096086480165030402") + bytes([last])
+
+
 class MLDSA:
     def __init__(self, params: Params):
         self.p = params
@@ -388,7 +411,7 @@ class MLDSA:
         h = _hint_bit_unpack(sig[pos:], p.k, p.omega)
         return ctilde, z, h
 
-    # ---------------- KeyGen_internal ----------------
+    # ---------------- Algorithm 6: KeyGen_internal ----------------
     def keygen_internal(self, xi: bytes):
         p = self.p
         seed = H(xi + bytes([p.k, p.l]), 128)
@@ -407,7 +430,7 @@ class MLDSA:
         sk = self._sk_encode(rho, K, tr, s1, s2, t0)
         return pk, sk
 
-    # ---------------- Sign_internal ----------------
+    # ---------------- Algorithm 7: Sign_internal ----------------
     def sign_internal(self, sk: bytes, mprime: bytes, rnd: bytes) -> bytes:
         p = self.p
         rho, K, tr, s1, s2, t0 = self._sk_decode(sk)
@@ -445,7 +468,7 @@ class MLDSA:
                 continue
             return self._sig_encode(ctilde, z, h)
 
-    # ---------------- Verify_internal ----------------
+    # ---------------- Algorithm 8: Verify_internal ----------------
     def verify_internal(self, pk: bytes, mprime: bytes, sig: bytes) -> bool:
         p = self.p
         if len(pk) != p.pk_len or len(sig) != p.sig_len:
@@ -468,7 +491,7 @@ class MLDSA:
         ctilde2 = H(mu + self._w1_encode(w1p), p.ctilde_len)
         return _inf_norm(z) < p.gamma1 - p.beta and hmac.compare_digest(ctilde, ctilde2)
 
-    # ---------------- public API ----------------
+    # ---------------- Algorithms 1-3: public API ----------------
     def keygen(self, seed: bytes = None):
         """Returns (public_key, secret_key). `seed` (32 bytes) only for testing."""
         xi = seed if seed is not None else os.urandom(32)
@@ -491,11 +514,20 @@ class MLDSA:
         mprime = bytes([0, len(ctx)]) + ctx + message
         return self.verify_internal(pk, mprime, sig)
 
-    # ---------------- HashML-DSA ----------------
+    # ---------------- HashML-DSA (pre-hash, Algorithms 4-5) ----------------
     _OIDS = {
-        "SHA-256": (bytes.fromhex("0609608648016503040201"), lambda m: hashlib.sha256(m).digest()),
-        "SHA-512": (bytes.fromhex("0609608648016503040203"), lambda m: hashlib.sha512(m).digest()),
-        "SHAKE128": (bytes.fromhex("060960864801650304020B"), lambda m: hashlib.shake_128(m).digest(32)),
+        "SHA-256":     (_der_oid(1),  lambda m: hashlib.sha256(m).digest()),
+        "SHA-384":     (_der_oid(2),  lambda m: hashlib.sha384(m).digest()),
+        "SHA-512":     (_der_oid(3),  lambda m: hashlib.sha512(m).digest()),
+        "SHA-224":     (_der_oid(4),  lambda m: hashlib.sha224(m).digest()),
+        "SHA-512/224": (_der_oid(5),  lambda m: hashlib.new("sha512_224", m).digest()),
+        "SHA-512/256": (_der_oid(6),  lambda m: hashlib.new("sha512_256", m).digest()),
+        "SHA3-224":    (_der_oid(7),  lambda m: hashlib.sha3_224(m).digest()),
+        "SHA3-256":    (_der_oid(8),  lambda m: hashlib.sha3_256(m).digest()),
+        "SHA3-384":    (_der_oid(9),  lambda m: hashlib.sha3_384(m).digest()),
+        "SHA3-512":    (_der_oid(10), lambda m: hashlib.sha3_512(m).digest()),
+        "SHAKE128":    (_der_oid(11), lambda m: hashlib.shake_128(m).digest(32)),
+        "SHAKE256":    (_der_oid(12), lambda m: hashlib.shake_256(m).digest(64)),
     }
 
     def _prehash(self, message, ctx, hash_name):
