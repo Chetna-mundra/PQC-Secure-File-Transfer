@@ -27,7 +27,7 @@ from network.protocol import (
     recv_message
 )
 
-from network import auth
+from network import auth, keystore, registry
 
 
 # ---------------------------------------------------------
@@ -72,11 +72,12 @@ RESPONSE_AAD = (
 
 KEYS_DIR = PROJECT_ROOT / "keys"
 
-# The server's ML-DSA public key, distributed out of band.
-# The client trusts ONLY this key.
-TRUSTED_SERVER_KEY = KEYS_DIR / "trusted_server.pk"
+# Server keys this client trusts: one JSON file per key in
+# keys/trusted_servers/ (add with 'python keytool.py trust-server',
+# remove with 'python keytool.py revoke-server').
+# The client trusts ONLY these keys.
 
-# keys/<identity>.pk and keys/<identity>.sk
+# The client's own key is stored encrypted in keys/<identity>/
 DEFAULT_IDENTITY = "client"
 
 
@@ -269,15 +270,18 @@ def send_file(
     host: str = HOST,
     port: int = PORT,
     identity: str = DEFAULT_IDENTITY,
-    trusted_server_key=None
+    passphrase: str = None,
+    keys_dir=None,
+    trusted_servers_dir=None,
+    key_id: str = None
 ):
     """
     Send one file to the server.
-
     Returns a result dictionary on success.
 
-    Raises an exception on failure so that callers such
-    as Person 3's GUI can reliably detect failure.
+    The client's ML-DSA key is stored encrypted: pass the
+    passphrase, or leave it None to be asked in the terminal
+    (or to read PQC_KEY_PASSPHRASE).
     """
 
     file_path = Path(
@@ -306,36 +310,66 @@ def send_file(
         )
 
     # =====================================================
-    # LOAD ML-DSA IDENTITY + PINNED SERVER KEY
+    # UNLOCK ML-DSA IDENTITY + LOAD TRUSTED SERVER KEYS
     # =====================================================
     #
-    # Done before any network activity so that a missing
-    # key file fails immediately with a clear message.
+    # Done before any network activity so that a locked,
+    # expired or missing key fails immediately with a
+    # clear message.
 
-    if trusted_server_key is None:
-        trusted_server_key = TRUSTED_SERVER_KEY
+    keys_dir = (
+        Path(keys_dir) if keys_dir else KEYS_DIR
+    )
+
+    trusted_servers_dir = (
+        Path(trusted_servers_dir)
+        if trusted_servers_dir
+        else keys_dir / "trusted_servers"
+    )
+
+    if passphrase is None:
+
+        passphrase = keystore.get_passphrase(
+            f"Passphrase for key '{identity}': "
+        )
 
     try:
 
-        server_sig_pk = auth.load_public_key(
-            str(trusted_server_key)
+        own_identity = keystore.load_identity(
+            identity,
+            passphrase,
+            keys_dir=keys_dir,
+            key_id=key_id
         )
 
-        (
-            client_sig_pk,
-            client_sig_sk
-        ) = auth.load_identity(
-            str(KEYS_DIR),
-            identity
-        )
+    finally:
 
-    except FileNotFoundError as error:
+        passphrase = None
+
+    client_sig_pk = own_identity.public_key
+    client_sig_sk = own_identity.secret_key
+
+    # Only keys that are currently valid (not expired, not
+    # revoked) are offered to the server.
+    offered = registry.TrustStore(
+        trusted_servers_dir,
+        role="server"
+    ).valid_entries()[:auth.MAX_TRUSTED_IDS]
+
+    if not offered:
 
         raise FileNotFoundError(
-            f"Missing ML-DSA key file: {error.filename}. "
-            f"Run 'python keytool.py' first "
-            f"(see INTEGRATION.md)."
-        ) from error
+            f"No valid trusted server key in "
+            f"{trusted_servers_dir}. Add one with "
+            f"'python keytool.py trust-server "
+            f"<server identity file>' (expired or revoked "
+            f"keys are ignored)."
+        )
+
+    client_key_ids = b"".join(
+        bytes.fromhex(entry["key_id"])
+        for entry in offered
+    )
 
     print("=" * 60)
     print(
@@ -429,10 +463,20 @@ def send_file(
 
         client_nonce = auth.new_nonce()
 
+        # ClientHello = nonce || count || key ids || ML-KEM key.
+        # The key ids are the server keys this client trusts, so
+        # the server can pick one of them while keys are rotated.
+        client_hello = (
+            client_nonce
+            + bytes([len(offered)])
+            + client_key_ids
+            + public_key
+        )
+
         send_message(
             client_socket,
-            client_nonce + public_key,
-            max_size=auth.NONCE_LEN + kem.ek_size
+            client_hello,
+            max_size=len(client_hello)
         )
 
         print(
@@ -449,6 +493,7 @@ def send_file(
 
         hello_size = (
             auth.NONCE_LEN
+            + auth.KEY_ID_LEN
             + kem.ct_size
             + auth.DSA.p.sig_len
         )
@@ -458,23 +503,41 @@ def send_file(
             max_size=hello_size
         )
 
+        if server_hello == auth.NO_COMMON_KEY_MSG:
+
+            raise RuntimeError(
+                "The server has no unexpired key that this "
+                "client trusts (the server's key may have "
+                "been rotated or have expired). Add the "
+                "server's new identity with "
+                "'python keytool.py trust-server'."
+            )
+
         if len(server_hello) != hello_size:
 
             raise ValueError(
                 "Received server hello has invalid size"
             )
 
+        ciphertext_start = (
+            auth.NONCE_LEN + auth.KEY_ID_LEN
+        )
+
         server_nonce = server_hello[
             :auth.NONCE_LEN
         ]
 
+        server_key_id = server_hello[
+            auth.NONCE_LEN:ciphertext_start
+        ]
+
         ciphertext = server_hello[
-            auth.NONCE_LEN:
-            auth.NONCE_LEN + kem.ct_size
+            ciphertext_start:
+            ciphertext_start + kem.ct_size
         ]
 
         server_signature = server_hello[
-            auth.NONCE_LEN + kem.ct_size:
+            ciphertext_start + kem.ct_size:
         ]
 
         print(
@@ -483,14 +546,37 @@ def send_file(
             f"{len(server_signature)} bytes signature"
         )
 
-        # The transcript is built from the PINNED server key,
-        # never from a key supplied by the peer.
+        # The server only NAMES the key it used. The key itself
+        # comes from this client's own trusted list, never from
+        # the peer, and must be one of the ids that were offered.
+        server_entry = next(
+            (
+                entry
+                for entry in offered
+                if bytes.fromhex(entry["key_id"])
+                == server_key_id
+            ),
+            None
+        )
+
+        if server_entry is None:
+
+            raise RuntimeError(
+                "Server authentication failed: the server "
+                "used a key that this client does not trust"
+            )
+
+        server_sig_pk = bytes.fromhex(
+            server_entry["public_key"]
+        )
+
         transcript = auth.build_transcript(
             client_nonce,
             server_nonce,
             public_key,
             ciphertext,
-            server_sig_pk
+            server_sig_pk,
+            client_key_ids
         )
 
         # Verify BEFORE decapsulating or using anything else.
@@ -923,6 +1009,7 @@ def send_file(
             "sha256": original_hash,
             "server_sha256": server_hash,
             "ml_dsa": auth.DSA.p.name,
+            "server_name": server_entry["name"],
             "server_key_fingerprint": auth.fingerprint(
                 server_sig_pk
             ),
