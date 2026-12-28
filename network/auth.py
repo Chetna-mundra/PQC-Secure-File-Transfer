@@ -1,20 +1,5 @@
-"""
-network/auth.py -- ML-DSA authentication helpers for the PQC file-transfer project.
-
-No sockets in here on purpose: client.py / server.py call these functions, so
-everything stays unit-testable.
-
-Signature policy (matches the scaling advice):
-  * small, bounded messages (handshake transcript, receipts)  -> pure ML-DSA
-  * files and manifests (arbitrary size, streamed)            -> HashML-DSA (SHA-512)
-  * a different context string per purpose -> no cross-use / replay between roles
-"""
-
 import hashlib
-import hmac
-import json
 import os
-from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -22,21 +7,28 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from mldsa import ML_DSA_65
 
 DSA = ML_DSA_65                       # change here to switch parameter set everywhere
-PROTO_VERSION = b"PQC-FT/1"
+PROTO_VERSION = b"PQC-FT/2"
 
-CTX_SERVER_HELLO = b"pqc-file-transfer/v1/server-hello"
-CTX_CLIENT_AUTH = b"pqc-file-transfer/v1/client-auth"
-CTX_RECEIPT = b"pqc-file-transfer/v1/receipt"
-CTX_FILE = b"pqc-file-transfer/v1/file"
-CTX_MANIFEST = b"pqc-file-transfer/v1/manifest"
+CTX_SERVER_HELLO = b"pqc-file-transfer/v2/server-hello"
+CTX_CLIENT_AUTH = b"pqc-file-transfer/v2/client-auth"
+CTX_RECEIPT = b"pqc-file-transfer/v2/receipt"
+CTX_FILE = b"pqc-file-transfer/v2/file"
+CTX_MANIFEST = b"pqc-file-transfer/v2/manifest"
+CTX_IDENTITY = b"pqc-file-transfer/v2/identity"      # self-signature on an identity record
+CTX_ROLLOVER = b"pqc-file-transfer/v2/rollover"      # old key vouching for its successor
 
 # AES-GCM associated-data labels for the extra encrypted messages
-AAD_CLIENT_AUTH = b"PQC-FT/1 client-auth|"
-AAD_FILE_SIG = b"PQC-FT/1 file-signature|"
+AAD_CLIENT_AUTH = b"PQC-FT/2 client-auth|"
+AAD_FILE_SIG = b"PQC-FT/2 file-signature|"
 
 NONCE_LEN = 32                        # handshake nonces
+KEY_ID_LEN = 32                       # SHA-256 of a public key
+MAX_TRUSTED_IDS = 8                   # max server key ids a client may offer
 GCM_NONCE_LEN = 12
 GCM_TAG_LEN = 16
+
+# Sent (unauthenticated) by a server that has no key the client trusts.
+NO_COMMON_KEY_MSG = b"PQC-FT/2 NO-COMMON-SERVER-KEY"
 
 # Exact sizes of the sealed messages (for recv_message max_size)
 CLIENT_AUTH_MSG_SIZE = GCM_NONCE_LEN + DSA.p.pk_len + DSA.p.sig_len + GCM_TAG_LEN
@@ -46,125 +38,72 @@ FILE_SIG_MSG_SIZE = GCM_NONCE_LEN + DSA.p.sig_len + GCM_TAG_LEN
 # --------------------------------------------------------------------------
 # small utilities
 # --------------------------------------------------------------------------
-def fingerprint(pk: bytes) -> str:
+def key_id(pk: bytes) -> str:
+    """Identifier of a public key: hex SHA-256 (64 characters)."""
     return hashlib.sha256(pk).hexdigest()
 
 
+fingerprint = key_id                  # same value, kept under the older name
+
+
+def key_id_bytes(pk: bytes) -> bytes:
+    return hashlib.sha256(pk).digest()
+
+
 def _lp(*parts: bytes) -> bytes:
-    """Length-prefix every field (4-byte big endian) -> unambiguous encoding."""
+    """writes each part with a 4-byte length in front and joins them to ensure unambiguous encoding."""
     return b"".join(len(p).to_bytes(4, "big") + p for p in parts)
 
 
-def new_nonce() -> bytes:
-    return os.urandom(32)
-
-
-# --------------------------------------------------------------------------
-# identity keys on disk
-# --------------------------------------------------------------------------
-def generate_identity(directory: str, name: str):
-    """Creates <dir>/<name>.pk and <dir>/<name>.sk (sk is chmod 600)."""
-    d = Path(directory)
-    d.mkdir(parents=True, exist_ok=True)
-    pk, sk = DSA.keygen()
-    (d / f"{name}.pk").write_bytes(pk)
-    sk_path = d / f"{name}.sk"
-    sk_path.write_bytes(sk)
-    try:
-        os.chmod(sk_path, 0o600)
-    except OSError:
-        pass                                   # Windows: chmod is mostly a no-op
-    return pk, sk
-
-
-def load_identity(directory: str, name: str):
-    d = Path(directory)
-    pk = (d / f"{name}.pk").read_bytes()
-    sk = (d / f"{name}.sk").read_bytes()
-    if len(pk) != DSA.p.pk_len or len(sk) != DSA.p.sk_len:
-        raise ValueError("identity key has wrong size for the configured ML-DSA parameter set")
-    return pk, sk
-
-
-def load_public_key(path: str) -> bytes:
-    pk = Path(path).read_bytes()
-    if len(pk) != DSA.p.pk_len:
-        raise ValueError("public key has wrong size for the configured ML-DSA parameter set")
-    return pk
-
-
-def load_authorized_clients(directory: str) -> dict:
-    """Server side allow-list: every *.pk in the directory -> {fingerprint: pk}."""
-    out = {}
-    d = Path(directory)
-    if d.is_dir():
-        for f in d.glob("*.pk"):
-            pk = f.read_bytes()
-            if len(pk) == DSA.p.pk_len:
-                out[fingerprint(pk)] = pk
-    return out
-
-
-def pin_server_key(store_path: str, host: str, pk: bytes) -> bool:
-    """
-    Trust-on-first-use pinning (like SSH known_hosts) for when you can't
-    distribute the server key out of band. Returns True if the key is new or
-    matches the pinned one, False if it CHANGED (treat as an attack).
-    """
-    p = Path(store_path)
-    known = json.loads(p.read_text()) if p.exists() else {}
-    fp = fingerprint(pk)
-    if host not in known:
-        known[host] = fp
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(known, indent=2))
-        return True
-    return hmac.compare_digest(known[host], fp)
+def new_nonce() -> bytes:#returns new random seed
+    return os.urandom(NONCE_LEN)
 
 
 # --------------------------------------------------------------------------
 # handshake  (pure ML-DSA over the transcript)
 # --------------------------------------------------------------------------
-def build_transcript(client_nonce: bytes, server_nonce: bytes,
-                     kem_pk: bytes, kem_ct: bytes, server_sig_pk: bytes) -> bytes:
-    """Everything both sides contributed to the key exchange, unambiguously encoded."""
-    return _lp(PROTO_VERSION, client_nonce, server_nonce, kem_pk, kem_ct, server_sig_pk)
+def build_transcript(client_nonce: bytes, server_nonce: bytes, kem_pk: bytes, kem_ct: bytes,
+                     server_sig_pk: bytes, client_key_ids: bytes) -> bytes:
+    """
+    Everything both sides contributed to the key exchange, unambiguously encoded.
+    `client_key_ids` is the concatenated list of server key ids the client offered,
+    so tampering with that list in flight makes the two transcripts differ.
+    """
+    return _lp(PROTO_VERSION, client_nonce, server_nonce, kem_pk, kem_ct,
+               server_sig_pk, client_key_ids)
 
 
 def transcript_hash(transcript: bytes) -> bytes:
     return hashlib.sha512(transcript).digest()
 
 
-def sign_server_hello(server_sk: bytes, transcript: bytes) -> bytes:
+def sign_server_hello(server_sk: bytes, transcript: bytes) -> bytes:#pure ML-DSA signature over the transcript itself
     return DSA.sign(server_sk, transcript, ctx=CTX_SERVER_HELLO)
 
 
-def verify_server_hello(pinned_server_pk: bytes, transcript: bytes, sig: bytes) -> bool:
-    return DSA.verify(pinned_server_pk, transcript, sig, ctx=CTX_SERVER_HELLO)
+def verify_server_hello(server_pk: bytes, transcript: bytes, sig: bytes) -> bool:#pure ML-DSA signature over the transcript itself
+    return DSA.verify(server_pk, transcript, sig, ctx=CTX_SERVER_HELLO)
 
 
 def sign_client_auth(client_sk: bytes, client_pk: bytes, transcript: bytes) -> bytes:
-    """Client proves possession of its identity key *for this exact handshake*."""
+#The client proves it holds the key for this particular handshake, because the transcript contains the fresh nonces
     msg = _lp(transcript_hash(transcript), client_pk)
     return DSA.sign(client_sk, msg, ctx=CTX_CLIENT_AUTH)
 
 
-def verify_client_auth(authorized: dict, client_pk: bytes, transcript: bytes, sig: bytes) -> bool:
-    """authorized = load_authorized_clients(...). Rejects unknown keys before verifying."""
-    allowed = authorized.get(fingerprint(client_pk))
-    if allowed is None or not hmac.compare_digest(allowed, client_pk):
-        return False
+def verify_client_auth(client_pk: bytes, transcript: bytes, sig: bytes) -> bool:
+#checks only the signature, Whether the key is *trusted* is decided by the registry
     msg = _lp(transcript_hash(transcript), client_pk)
     return DSA.verify(client_pk, msg, sig, ctx=CTX_CLIENT_AUTH)
 
 
 def aad(label: bytes, transcript: bytes) -> bytes:
-    """AES-GCM associated data bound to this handshake."""
+#AES-GCM associated data bound to this handshake
     return label + transcript_hash(transcript)
 
 
 def seal(key: bytes, plaintext: bytes, associated_data: bytes) -> bytes:
-    """AES-256-GCM encrypt -> nonce(12) || ciphertext||tag."""
+#encrypts with AES-256-GCM using a fresh random 12-byte nonce and returns nonce(12) || ciphertext||tag.
     nonce = os.urandom(GCM_NONCE_LEN)
     return nonce + AESGCM(key).encrypt(nonce, plaintext, associated_data)
 
@@ -199,19 +138,16 @@ def file_digest(path: str, filename: str) -> bytes:
     """
     SHA-512 over (len(name) || name || file bytes), streamed in 1 MB chunks.
     Binding the name stops an attacker renaming a validly signed file.
-    The server can compute the same digest incrementally while receiving.
     """
-    name = filename.encode()
-    h = hashlib.sha512()
-    h.update(len(name).to_bytes(4, "big") + name)
+    hasher = new_file_hasher(filename)
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.digest()
+            hasher.update(chunk)
+    return hasher.digest()
 
 
 def new_file_hasher(filename: str):
-    """Incremental version: call .update(chunk) per received chunk, then .digest()."""
+    """Incremental version: call .update(chunk) per chunk, then .digest()."""
     name = filename.encode()
     h = hashlib.sha512()
     h.update(len(name).to_bytes(4, "big") + name)

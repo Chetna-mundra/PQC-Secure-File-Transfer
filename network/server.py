@@ -28,7 +28,7 @@ from network.protocol import (
     recv_message
 )
 
-from network import auth
+from network import auth, keystore, registry
 
 
 # ---------------------------------------------------------
@@ -77,11 +77,15 @@ RESPONSE_AAD = (
 
 KEYS_DIR = PROJECT_ROOT / "keys"
 
-# keys/server.pk and keys/server.sk
+# The server's encrypted keys live in keys/server/ (see keytool.py).
 SERVER_IDENTITY = "server"
 
-# Public keys (*.pk) of clients allowed to upload.
+# One JSON file per trusted client key
+# (see keytool.py approve / revoke-client).
 AUTHORIZED_DIR = PROJECT_ROOT / "authorized_clients"
+
+# Warn at startup when a server key expires within this many days.
+EXPIRY_WARNING_DAYS = 14
 
 
 # ---------------------------------------------------------
@@ -291,7 +295,10 @@ def send_error_response(
 def start_server(
     host: str = HOST,
     port: int = PORT,
-    once: bool = True
+    once: bool = True,
+    passphrase: str = None,
+    keys_dir=None,
+    authorized_dir=None
 ):
 
     RECEIVED_DIR.mkdir(
@@ -326,55 +333,96 @@ def start_server(
     )
 
     # -----------------------------------------------------
-    # Load ML-DSA identity + authorized client keys
+    # Unlock ML-DSA server keys + open the client registry
     # -----------------------------------------------------
+    #
+    # Server keys are stored encrypted. They are unlocked once
+    # here and kept in memory only. The client registry is NOT
+    # loaded here: it is read again for every connection, so
+    # approvals and revocations apply without a restart.
+
+    keys_dir = (
+        Path(keys_dir) if keys_dir else KEYS_DIR
+    )
+
+    authorized_dir = (
+        Path(authorized_dir)
+        if authorized_dir
+        else AUTHORIZED_DIR
+    )
+
+    if passphrase is None:
+
+        passphrase = keystore.get_passphrase(
+            "Server key passphrase: "
+        )
 
     try:
 
         (
-            server_sig_pk,
-            server_sig_sk
-        ) = auth.load_identity(
-            str(KEYS_DIR),
-            SERVER_IDENTITY
+            server_identities,
+            key_notes
+        ) = keystore.load_server_identities(
+            passphrase,
+            name=SERVER_IDENTITY,
+            keys_dir=keys_dir
         )
 
-    except FileNotFoundError as error:
+    finally:
 
-        raise FileNotFoundError(
-            f"Missing ML-DSA server key: {error.filename}. "
-            f"Run 'python keytool.py server' first "
-            f"(see INTEGRATION.md)."
-        ) from error
+        passphrase = None
 
-    authorized_clients = (
-        auth.load_authorized_clients(
-            str(AUTHORIZED_DIR)
-        )
+    client_registry = registry.TrustStore(
+        authorized_dir,
+        role="client"
     )
-
-    if not authorized_clients:
-
-        raise FileNotFoundError(
-            f"No authorized client keys found in "
-            f"{AUTHORIZED_DIR}. Copy each client's "
-            f".pk file there (see INTEGRATION.md)."
-        )
 
     print(
         f"[+] ML-DSA parameter set: "
         f"{auth.DSA.p.name}"
     )
 
-    print(
-        f"[+] Server key fingerprint: "
-        f"{auth.fingerprint(server_sig_pk)}"
+    for identity in server_identities:
+
+        days_left = (
+            identity.expires - keystore.utcnow()
+        ).days
+
+        print(
+            f"[+] Server key {identity.key_id[:16]}... "
+            f"valid until "
+            f"{keystore.to_iso(identity.expires)}"
+        )
+
+        if days_left <= EXPIRY_WARNING_DAYS:
+
+            print(
+                f"[!] WARNING: this key expires in "
+                f"{max(days_left, 0)} day(s). "
+                f"Run: python keytool.py rotate server"
+            )
+
+    for note in key_notes:
+
+        print(
+            f"[!] {note}"
+        )
+
+    trusted_clients = (
+        client_registry.valid_entries()
     )
 
     print(
-        f"[+] Authorized clients: "
-        f"{len(authorized_clients)}"
+        f"[+] Trusted client keys: "
+        f"{len(trusted_clients)}"
     )
+
+    if not trusted_clients:
+
+        print(
+            "[!] No client is trusted yet. Approve one with: "
+            "python keytool.py approve <identity file>"
+        )
 
     print()
 
@@ -456,18 +504,24 @@ def start_server(
                     "[1/8] Receiving client hello (public key + nonce)..."
                 )
 
+                # ClientHello = nonce || count || key ids || ML-KEM key
+                #
+                # The key ids are the server keys this client is
+                # willing to trust, so the server can pick one of them
+                # while keys are being rotated.
+
                 client_hello = recv_message(
                     connection,
                     max_size=(
                         auth.NONCE_LEN
+                        + 1
+                        + auth.KEY_ID_LEN
+                        * auth.MAX_TRUSTED_IDS
                         + kem.ek_size
                     )
                 )
 
-                if (
-                    len(client_hello)
-                    != auth.NONCE_LEN + kem.ek_size
-                ):
+                if len(client_hello) < auth.NONCE_LEN + 1:
 
                     raise ValueError(
                         "Invalid client hello size"
@@ -477,8 +531,40 @@ def start_server(
                     :auth.NONCE_LEN
                 ]
 
+                id_count = client_hello[
+                    auth.NONCE_LEN
+                ]
+
+                if not (
+                    1 <= id_count <= auth.MAX_TRUSTED_IDS
+                ):
+
+                    raise ValueError(
+                        "Invalid client hello"
+                    )
+
+                ids_end = (
+                    auth.NONCE_LEN
+                    + 1
+                    + auth.KEY_ID_LEN * id_count
+                )
+
+                if (
+                    len(client_hello)
+                    != ids_end + kem.ek_size
+                ):
+
+                    raise ValueError(
+                        "Invalid client hello size"
+                    )
+
+                client_key_ids = client_hello[
+                    auth.NONCE_LEN + 1:
+                    ids_end
+                ]
+
                 public_key = client_hello[
-                    auth.NONCE_LEN:
+                    ids_end:
                 ]
 
                 print(
@@ -492,6 +578,62 @@ def start_server(
 
                 print(
                     "[2/8] Performing ML-KEM encapsulation + signing server hello..."
+                )
+
+                # Choose a server key the client trusts. While keys
+                # are being rotated the server holds several: the
+                # newest one the client listed is used (a key that
+                # has been replaced by another candidate is skipped).
+
+                offered_ids = {
+                    client_key_ids[
+                        i:i + auth.KEY_ID_LEN
+                    ].hex()
+                    for i in range(
+                        0,
+                        len(client_key_ids),
+                        auth.KEY_ID_LEN
+                    )
+                }
+
+                now = keystore.utcnow()
+
+                usable_keys = [
+                    candidate
+                    for candidate in server_identities
+                    if candidate.key_id in offered_ids
+                    and not candidate.is_expired(now)
+                ]
+
+                if not usable_keys:
+
+                    # Unauthenticated hint, so the client can show
+                    # a clear message instead of a dropped connection.
+                    send_message(
+                        connection,
+                        auth.NO_COMMON_KEY_MSG,
+                        max_size=len(
+                            auth.NO_COMMON_KEY_MSG
+                        )
+                    )
+
+                    raise ValueError(
+                        "No unexpired server key is trusted "
+                        "by this client"
+                    )
+
+                server_identity = (
+                    keystore.preferred_identity(
+                        usable_keys
+                    )
+                )
+
+                server_sig_pk = (
+                    server_identity.public_key
+                )
+
+                server_sig_sk = (
+                    server_identity.secret_key
                 )
 
                 (
@@ -525,7 +667,8 @@ def start_server(
                     server_nonce,
                     public_key,
                     ciphertext,
-                    server_sig_pk
+                    server_sig_pk,
+                    client_key_ids
                 )
 
                 server_signature = (
@@ -539,11 +682,15 @@ def start_server(
                     connection,
                     (
                         server_nonce
+                        + bytes.fromhex(
+                            server_identity.key_id
+                        )
                         + ciphertext
                         + server_signature
                     ),
                     max_size=(
                         auth.NONCE_LEN
+                        + auth.KEY_ID_LEN
                         + kem.ct_size
                         + auth.DSA.p.sig_len
                     )
@@ -610,8 +757,33 @@ def start_server(
                     auth.DSA.p.pk_len:
                 ]
 
+                # Is this key trusted, unexpired and not revoked?
+                # The registry is read from disk on every connection,
+                # so revocations apply immediately. Checking it first
+                # also avoids a signature verification for unknown keys.
+
+                (
+                    registry_entry,
+                    reject_reason
+                ) = client_registry.authorize(
+                    client_sig_pk
+                )
+
+                if reject_reason is not None:
+
+                    # The reason stays in the server log. The client
+                    # only learns that authentication failed.
+                    print(
+                        f"      Rejected client key "
+                        f"{auth.key_id(client_sig_pk)[:16]}...: "
+                        f"{reject_reason}"
+                    )
+
+                    raise ValueError(
+                        "Client authentication failed"
+                    )
+
                 if not auth.verify_client_auth(
-                    authorized_clients,
                     client_sig_pk,
                     transcript,
                     client_auth_sig
@@ -629,7 +801,8 @@ def start_server(
 
                 print(
                     f"      Client authenticated: "
-                    f"{client_fingerprint[:16]}..."
+                    f"{registry_entry['name']} "
+                    f"({client_fingerprint[:16]}...)"
                 )
 
                 send_secure_json(
@@ -1000,6 +1173,7 @@ def start_server(
                                 f"with SHA-512"
                             ),
                             "context": auth.CTX_FILE.decode(),
+                            "client_name": registry_entry["name"],
                             "client_fingerprint": client_fingerprint,
                             "signature": file_signature.hex()
                         },
@@ -1167,4 +1341,24 @@ def start_server(
 
 if __name__ == "__main__":
 
-    start_server()
+    try:
+
+        start_server()
+
+    except keystore.KeystoreError as error:
+
+        # e.g. wrong passphrase, missing or expired server key
+        print()
+        print("=" * 60)
+        print(
+            "SERVER ERROR"
+        )
+        print("=" * 60)
+
+        print(
+            f"Message: {error}"
+        )
+
+        print("=" * 60)
+
+        sys.exit(1)
