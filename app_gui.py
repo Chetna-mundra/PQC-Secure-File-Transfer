@@ -1,8 +1,9 @@
+import os
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog
 import threading
 from network.client import send_file
-from network import auth
+from network import auth, keystore
 
 #colors
 BG_MAIN = "#1e1e2e"       
@@ -14,6 +15,22 @@ LOG_FG = "#50fa7b"
 STAGE_INACTIVE = "#313244"
 STAGE_ACTIVE = "#89b4fa"  
 STAGE_DONE = "#a6e3a1"    
+
+#key passphrase is kept in memory only, for this app session
+passphrase_cache = None
+
+def ask_passphrase():
+    #the client's private key is stored encrypted, so it must be unlocked first
+    if os.environ.get(keystore.ENV_PASSPHRASE):
+        return os.environ[keystore.ENV_PASSPHRASE]
+    if passphrase_cache:
+        return passphrase_cache
+    return simpledialog.askstring(
+        "Unlock key",
+        "Passphrase for your client key:",
+        show="*",
+        parent=window
+    )
 
 def select_file():
     #to pick what file we want to transfer
@@ -55,7 +72,8 @@ def reset_stages():
     aes_info_val.config(text="Waiting...", fg="#a6adc8")
     hash_info_val.config(text="Waiting...", fg="#a6adc8")
 
-def run_network(path, host, port):
+def run_network(path, host, port, passphrase):
+    global passphrase_cache
     try:
         #connecting
         ui(update_stage, 1, "active")
@@ -67,7 +85,8 @@ def run_network(path, host, port):
 
         #send file thingg (key exchange, authentication, encryption and
         #verification all happen inside send_file; it raises on any failure)
-        result = send_file(file_path=path, host=host, port=port)
+        passphrase_cache = passphrase
+        result = send_file(file_path=path, host=host, port=port, passphrase=passphrase)
 
         ui(update_stage, 2, "done")
         log("Shared secret created.\n")
@@ -104,6 +123,8 @@ def run_network(path, host, port):
         ui(status_label.config, text="Status: Done!", fg="#50fa7b")
         ui(messagebox.showinfo, "Success", "File sent and verified successfully!")
     except Exception as e:
+        if isinstance(e, keystore.WrongPassphraseError):
+            passphrase_cache = None
         log(f"[!] Error: {e}\n\n")
         ui(status_label.config, text="Status: Failed!", fg="#f38ba8")
         ui(messagebox.showerror, "Error", str(e))
@@ -125,13 +146,17 @@ def start_transfer():
         messagebox.showerror("Error", "Port must be a number!")
         return
 
+    passphrase = ask_passphrase()
+    if not passphrase:
+        return
+
     send_btn.config(state=tk.DISABLED)
     status_label.config(text="Status: Sending...", fg="#89b4fa")
     log_box.delete(1.0, tk.END)
     reset_stages()
 
     #thread so tht tkinter doesn't freeze during socket calls 
-    thread = threading.Thread(target=run_network, args=(path, host, port), daemon=True)
+    thread = threading.Thread(target=run_network, args=(path, host, port, passphrase), daemon=True)
     thread.start()
 
 #window details
