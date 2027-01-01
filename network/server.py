@@ -75,7 +75,7 @@ from network.protocol import (
     DEFAULT_MAX_STORED_BYTES_PER_CLIENT,
 )
 
-from network import auth
+from network import auth, keystore, registry
 
 
 # ---------------------------------------------------------
@@ -117,10 +117,13 @@ MAX_TRANSFER_ID_ATTEMPTS = 16
 
 KEYS_DIR = PROJECT_ROOT / "keys"
 
-# keys/server.pk and keys/server.sk
+# The server's encrypted keys live in keys/server/ (see keytool.py).
 SERVER_IDENTITY = "server"
 
-# Public keys (*.pk) of clients allowed to upload.
+# Warn at startup when a server key expires within this many days.
+EXPIRY_WARNING_DAYS = 14
+
+# One JSON file per trusted client key (see keytool.py approve).
 AUTHORIZED_DIR = PROJECT_ROOT / "authorized_clients"
 
 _LOG_LOCK = threading.Lock()
@@ -190,11 +193,13 @@ def derive_aes_key(shared_secret: bytes, transcript: bytes) -> bytes:
 
 def load_server_auth(
     keys_dir: Path | None = None,
-    authorized_dir: Path | None = None
+    authorized_dir: Path | None = None,
+    passphrase: str | None = None
 ) -> dict:
     """
-    Load the server's ML-DSA identity and the allow-list of client
-    public keys. The result is read-only and shared by all sessions.
+    Unlock the server's ML-DSA keys and open the client registry.
+    The registry is read again on every connection, so approvals and
+    revocations apply without a restart.
     """
 
     keys_dir = Path(keys_dir) if keys_dir else KEYS_DIR
@@ -202,33 +207,22 @@ def load_server_auth(
         Path(authorized_dir) if authorized_dir else AUTHORIZED_DIR
     )
 
-    try:
-        server_sig_pk, server_sig_sk = auth.load_identity(
-            str(keys_dir),
-            SERVER_IDENTITY
-        )
-    except FileNotFoundError as error:
-        raise FileNotFoundError(
-            f"Missing ML-DSA server key: {error.filename}. "
-            f"Run 'python keytool.py server' first "
-            f"(see README.md)."
-        ) from error
+    if passphrase is None:
+        passphrase = keystore.get_passphrase("Server key passphrase: ")
 
-    authorized_clients = auth.load_authorized_clients(
-        str(authorized_dir)
+    identities, notes = keystore.load_server_identities(
+        passphrase,
+        name=SERVER_IDENTITY,
+        keys_dir=keys_dir
     )
 
-    if not authorized_clients:
-        raise FileNotFoundError(
-            f"No authorized client keys found in "
-            f"{authorized_dir}. Copy each client's "
-            f".pk file there (see README.md)."
-        )
-
     return {
-        "public_key": server_sig_pk,
-        "secret_key": server_sig_sk,
-        "authorized_clients": authorized_clients,
+        "identities": identities,
+        "notes": notes,
+        "client_registry": registry.TrustStore(
+            authorized_dir,
+            role="client"
+        ),
     }
 
 
@@ -699,6 +693,7 @@ class StreamingTransferWriter:
         self._signature_hasher = auth.new_file_hasher(self.filename)
         self.bytes_written = 0
         self._finalized = False
+        self.client_name = None
 
         if expected_size is not None:
             if (
@@ -847,6 +842,7 @@ class StreamingTransferWriter:
                 "sha512": file_digest_512.hex(),
                 "context": auth.CTX_FILE.decode(),
                 "client_fingerprint": auth.fingerprint(client_sig_pk),
+                "client_name": self.client_name,
                 # Stored so the signature stays checkable even if the
                 # key file is later replaced. Trust still comes from
                 # matching the fingerprint, not from this field.
@@ -869,6 +865,20 @@ class StreamingTransferWriter:
                 self.staging_dir.rename(self.final_dir)
 
             self._finalized = True
+
+            # Record next to the transfer folder, as the key management
+            # code expects. The folder is already saved, so a failure
+            # here must not fail the upload.
+            try:
+                _write_file_exclusive(
+                    self.base_dir / f"{self.transfer_id}.sig.json",
+                    json.dumps(
+                        {**manifest, "signature": file_signature.hex()},
+                        indent=2
+                    ).encode("utf-8")
+                )
+            except OSError as error:
+                _log(f"[!] Could not write signature record: {error}")
 
         except Exception:
             self.abort()
@@ -1065,6 +1075,7 @@ def _handle_streaming_batch(
     server_sig_sk: bytes,
     transcript: bytes,
     client_lease: ClientLease,
+    client_name: str,
     max_batch_files: int = MAX_BATCH_FILES,
     max_file_size: int = MAX_FILE_SIZE,
     max_batch_size: int = MAX_BATCH_SIZE,
@@ -1222,6 +1233,7 @@ def _handle_streaming_batch(
                 expected_size=file_size,
                 min_free_disk_bytes=min_free_disk_bytes
             )
+            writer.client_name = client_name
 
         except Exception as start_error:
             if writer is not None:
@@ -1732,8 +1744,6 @@ def handle_client(
         if server_auth is None:
             server_auth = load_server_auth()
 
-        server_sig_pk = server_auth["public_key"]
-        server_sig_sk = server_auth["secret_key"]
 
         # =================================================
         # 1. RECEIVE CLIENT HELLO (NONCE + ML-KEM PUBLIC KEY)
@@ -1744,17 +1754,33 @@ def handle_client(
             session_tag
         )
 
+        # ClientHello = nonce || count || trusted key ids || ML-KEM key
         client_hello = recv_message(
             connection,
-            max_size=auth.NONCE_LEN + kem.ek_size,
+            max_size=(
+                auth.NONCE_LEN + 1
+                + auth.KEY_ID_LEN * auth.MAX_TRUSTED_IDS
+                + kem.ek_size
+            ),
             deadline=handshake_deadline
         )
 
-        if len(client_hello) != auth.NONCE_LEN + kem.ek_size:
+        if len(client_hello) < auth.NONCE_LEN + 1:
             raise ValueError("Invalid client hello size")
 
         client_nonce = client_hello[:auth.NONCE_LEN]
-        public_key = client_hello[auth.NONCE_LEN:]
+        id_count = client_hello[auth.NONCE_LEN]
+
+        if not 1 <= id_count <= auth.MAX_TRUSTED_IDS:
+            raise ValueError("Invalid client hello")
+
+        ids_end = auth.NONCE_LEN + 1 + auth.KEY_ID_LEN * id_count
+
+        if len(client_hello) != ids_end + kem.ek_size:
+            raise ValueError("Invalid client hello size")
+
+        client_key_ids = client_hello[auth.NONCE_LEN + 1:ids_end]
+        public_key = client_hello[ids_end:]
 
         _log(
             f"      Received {len(public_key)} bytes",
@@ -1769,6 +1795,32 @@ def handle_client(
             "[2/5] Performing ML-KEM encapsulation + signing server hello...",
             session_tag
         )
+
+        # Choose a server key the client trusts (matters during rotation).
+        offered_ids = {
+            client_key_ids[i:i + auth.KEY_ID_LEN].hex()
+            for i in range(0, len(client_key_ids), auth.KEY_ID_LEN)
+        }
+        now = keystore.utcnow()
+        usable_keys = [
+            candidate for candidate in server_auth["identities"]
+            if candidate.key_id in offered_ids
+            and not candidate.is_expired(now)
+        ]
+
+        if not usable_keys:
+            send_message(
+                connection,
+                auth.NO_COMMON_KEY_MSG,
+                max_size=len(auth.NO_COMMON_KEY_MSG)
+            )
+            raise ValueError(
+                "No unexpired server key is trusted by this client"
+            )
+
+        server_identity = keystore.preferred_identity(usable_keys)
+        server_sig_pk = server_identity.public_key
+        server_sig_sk = server_identity.secret_key
 
         (
             shared_secret_server,
@@ -1795,7 +1847,8 @@ def handle_client(
             server_nonce,
             public_key,
             ciphertext,
-            server_sig_pk
+            server_sig_pk,
+            client_key_ids
         )
 
         server_signature = auth.sign_server_hello(
@@ -1810,8 +1863,16 @@ def handle_client(
 
         send_message(
             connection,
-            server_nonce + ciphertext + server_signature,
-            max_size=auth.NONCE_LEN + kem.ct_size + auth.DSA.p.sig_len
+            (
+                server_nonce
+                + bytes.fromhex(server_identity.key_id)
+                + ciphertext
+                + server_signature
+            ),
+            max_size=(
+                auth.NONCE_LEN + auth.KEY_ID_LEN
+                + kem.ct_size + auth.DSA.p.sig_len
+            )
         )
 
         # =================================================
@@ -1855,8 +1916,20 @@ def handle_client(
         client_sig_pk = auth_blob[:auth.DSA.p.pk_len]
         client_auth_sig = auth_blob[auth.DSA.p.pk_len:]
 
+        # Trusted, unexpired and not revoked?
+        registry_entry, reject_reason = (
+            server_auth["client_registry"].authorize(client_sig_pk)
+        )
+
+        if reject_reason is not None:
+            # The reason stays in the server log only.
+            _log(
+                f"      Rejected client key: {reject_reason}",
+                session_tag
+            )
+            raise ValueError("Client authentication failed")
+
         if not auth.verify_client_auth(
-            server_auth["authorized_clients"],
             client_sig_pk,
             transcript,
             client_auth_sig
@@ -1923,6 +1996,7 @@ def handle_client(
             server_sig_sk=server_sig_sk,
             transcript=transcript,
             client_lease=client_lease,
+            client_name=registry_entry["name"],
             max_batch_files=max_batch_files,
             max_file_size=max_file_size,
             max_batch_size=max_batch_size,
@@ -2144,7 +2218,8 @@ def start_server(
     keys_dir: Path | None = None,
     authorized_dir: Path | None = None,
     max_sessions_per_client: int = DEFAULT_MAX_SESSIONS_PER_CLIENT,
-    max_stored_bytes_per_client: int = DEFAULT_MAX_STORED_BYTES_PER_CLIENT
+    max_stored_bytes_per_client: int = DEFAULT_MAX_STORED_BYTES_PER_CLIENT,
+    passphrase: str | None = None
 ):
 
     if (
@@ -2193,7 +2268,28 @@ def start_server(
         )
 
     # Fail fast, before binding, if keys are missing.
-    server_auth = load_server_auth(keys_dir, authorized_dir)
+    server_auth = load_server_auth(keys_dir, authorized_dir, passphrase)
+    passphrase = None
+
+    key_lines = []
+    for identity in server_auth["identities"]:
+        days_left = (identity.expires - keystore.utcnow()).days
+        key_lines.append(
+            f"[+] Server key {identity.key_id[:16]}... valid until "
+            f"{keystore.to_iso(identity.expires)}"
+        )
+        if days_left <= EXPIRY_WARNING_DAYS:
+            key_lines.append(
+                f"[!] WARNING: this key expires in {max(days_left, 0)} "
+                f"day(s). Run: python keytool.py rotate server"
+            )
+    key_lines += [f"[!] {note}" for note in server_auth["notes"]]
+    trusted_count = len(server_auth["client_registry"].valid_entries())
+    if not trusted_count:
+        key_lines.append(
+            "[!] No client is trusted yet. Approve one with: "
+            "python keytool.py approve <identity file>"
+        )
 
     client_limits = ClientLimits(
         max_sessions_per_client,
@@ -2214,9 +2310,8 @@ def start_server(
         "",
         f"[+] ML-KEM parameter set: {PARAMETER_SET}",
         f"[+] ML-DSA parameter set: {auth.DSA.p.name}",
-        f"[+] Server key fingerprint: "
-        f"{auth.fingerprint(server_auth['public_key'])}",
-        f"[+] Authorized clients: {len(server_auth['authorized_clients'])}",
+        *key_lines,
+        f"[+] Trusted client keys: {trusted_count}",
         f"[+] Listening on {host}:{port}",
         f"[+] Mode: {'single transfer' if once else f'concurrent (max_workers={max_workers})'}",
         "",
@@ -2417,9 +2512,10 @@ def verify_stored_transfer(
         "transfer_id": transfer_id,
         "filename": filename,
         "client_fingerprint": client_fp,
-        "signer_authorized": client_fp in auth.load_authorized_clients(
-            str(authorized_dir)
-        ),
+        "signer_authorized": registry.TrustStore(
+            authorized_dir,
+            role="client"
+        ).authorize(public_key)[1] is None,
     }
 
 
@@ -2441,4 +2537,8 @@ if __name__ == "__main__":
         )
         sys.exit(0 if report["signer_authorized"] else 2)
 
-    start_server(once=False)
+    try:
+        start_server(once=False)
+    except keystore.KeystoreError as error:
+        _log(f"SERVER ERROR: {error}")
+        sys.exit(1)

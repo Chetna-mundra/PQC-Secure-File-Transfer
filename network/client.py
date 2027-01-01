@@ -61,7 +61,7 @@ from network.protocol import (
     receipt_status,
 )
 
-from network import auth
+from network import auth, keystore, registry
 
 
 # ---------------------------------------------------------
@@ -96,14 +96,13 @@ SOCKET_TIMEOUT = DEFAULT_SOCKET_TIMEOUT
 
 KEYS_DIR = PROJECT_ROOT / "keys"
 
-# The server's ML-DSA public key, distributed out of band.
-# The client trusts ONLY this key.
-TRUSTED_SERVER_KEY = KEYS_DIR / "trusted_server.pk"
+# Server keys this client trusts live in keys/trusted_servers/
+# (add with 'python keytool.py trust-server').
 
 # Signed server receipts, one JSON file per uploaded file.
 RECEIPTS_DIR = PROJECT_ROOT / "receipts"
 
-# keys/<identity>.pk and keys/<identity>.sk
+# The client's own key is stored encrypted in keys/<identity>/
 DEFAULT_IDENTITY = "client"
 
 
@@ -132,38 +131,54 @@ def derive_aes_key(shared_secret: bytes, transcript: bytes) -> bytes:
 
 def load_client_auth(
     identity: str = DEFAULT_IDENTITY,
-    trusted_server_key: str | os.PathLike | None = None
+    passphrase: str | None = None,
+    keys_dir: str | os.PathLike | None = None,
+    trusted_servers_dir: str | os.PathLike | None = None,
+    key_id: str | None = None
 ) -> dict:
     """
-    Load the client's ML-DSA identity and the pinned server key.
-    Called before any network activity so that a missing key
-    fails immediately with a clear message.
+    Unlock the client's ML-DSA key and load the trusted server keys.
+    Called before any network activity so that a locked, expired or
+    missing key fails immediately with a clear message.
     """
 
-    if trusted_server_key is None:
-        trusted_server_key = TRUSTED_SERVER_KEY
+    keys_dir = Path(keys_dir) if keys_dir else KEYS_DIR
+    trusted_servers_dir = (
+        Path(trusted_servers_dir)
+        if trusted_servers_dir
+        else keys_dir / "trusted_servers"
+    )
 
-    try:
-        server_sig_pk = auth.load_public_key(
-            str(trusted_server_key)
+    if passphrase is None:
+        passphrase = keystore.get_passphrase(
+            f"Passphrase for key '{identity}': "
         )
 
-        client_sig_pk, client_sig_sk = auth.load_identity(
-            str(KEYS_DIR),
-            identity
-        )
+    own_identity = keystore.load_identity(
+        identity,
+        passphrase,
+        keys_dir=keys_dir,
+        key_id=key_id
+    )
 
-    except FileNotFoundError as error:
+    # Only keys that are currently valid are offered to the server.
+    offered = registry.TrustStore(
+        trusted_servers_dir,
+        role="server"
+    ).valid_entries()[:auth.MAX_TRUSTED_IDS]
+
+    if not offered:
         raise FileNotFoundError(
-            f"Missing ML-DSA key file: {error.filename}. "
-            f"Run 'python keytool.py' first "
-            f"(see README.md)."
-        ) from error
+            f"No valid trusted server key in {trusted_servers_dir}. "
+            f"Add one with 'python keytool.py trust-server "
+            f"<server identity file>' (expired or revoked keys "
+            f"are ignored)."
+        )
 
     return {
-        "server_public_key": server_sig_pk,
-        "public_key": client_sig_pk,
-        "secret_key": client_sig_sk,
+        "offered": offered,
+        "public_key": own_identity.public_key,
+        "secret_key": own_identity.secret_key,
     }
 
 
@@ -480,27 +495,31 @@ def _save_receipt(record: dict) -> str | None:
 def verify_saved_receipt(
     receipt_path: str | os.PathLike,
     file_path: str | os.PathLike | None = None,
-    trusted_server_key: str | os.PathLike | None = None
+    trusted_servers_dir: str | os.PathLike | None = None
 ) -> dict:
     """
-    Check a saved receipt offline against the pinned server key, and
+    Check a saved receipt offline against the trusted server keys, and
     optionally against the original file. Raises ValueError on failure.
     """
 
     with open(receipt_path, encoding="utf-8") as receipt_file:
         record = json.load(receipt_file)
 
-    server_pk = auth.load_public_key(
-        str(trusted_server_key or TRUSTED_SERVER_KEY)
+    store = registry.TrustStore(
+        trusted_servers_dir or KEYS_DIR / "trusted_servers",
+        role="server"
     )
     digest = bytes.fromhex(record["sha512"])
 
-    if not auth.verify_receipt(
-        server_pk,
-        bytes.fromhex(record["transcript"]),
-        digest,
-        receipt_status(record["batch_id"], record["transfer_id"]),
-        bytes.fromhex(record["receipt_signature"])
+    if not any(
+        entry["status"] != "revoked" and auth.verify_receipt(
+            bytes.fromhex(entry["public_key"]),
+            bytes.fromhex(record["transcript"]),
+            digest,
+            receipt_status(record["batch_id"], record["transfer_id"]),
+            bytes.fromhex(record["receipt_signature"])
+        )
+        for entry in store.entries()
     ):
         raise ValueError("Receipt signature is invalid")
 
@@ -528,7 +547,7 @@ def _establish_session(
     server_nonce_validator).
     """
 
-    server_sig_pk = client_auth["server_public_key"]
+    offered = client_auth["offered"]
     client_sig_pk = client_auth["public_key"]
     client_sig_sk = client_auth["secret_key"]
 
@@ -585,14 +604,26 @@ def _establish_session(
 
         client_nonce = auth.new_nonce()
 
+        # ClientHello = nonce || count || trusted key ids || ML-KEM key
+        client_key_ids = b"".join(
+            bytes.fromhex(entry["key_id"]) for entry in offered
+        )
+        client_hello = (
+            client_nonce
+            + bytes([len(offered)])
+            + client_key_ids
+            + public_key
+        )
+
         send_message(
             client_socket,
-            client_nonce + public_key,
-            max_size=auth.NONCE_LEN + kem.ek_size
+            client_hello,
+            max_size=len(client_hello)
         )
 
         hello_size = (
             auth.NONCE_LEN
+            + auth.KEY_ID_LEN
             + kem.ct_size
             + auth.DSA.p.sig_len
         )
@@ -601,6 +632,13 @@ def _establish_session(
             client_socket,
             max_size=hello_size
         )
+
+        if server_hello == auth.NO_COMMON_KEY_MSG:
+            raise RuntimeError(
+                "The server has no unexpired key that this client "
+                "trusts. Add the server's new identity with "
+                "'python keytool.py trust-server'."
+            )
 
         if len(server_hello) != hello_size:
             # Check if the server rejected this connection immediately
@@ -625,21 +663,42 @@ def _establish_session(
             )
 
         server_nonce = server_hello[:auth.NONCE_LEN]
+        ciphertext_start = auth.NONCE_LEN + auth.KEY_ID_LEN
+        server_key_id = server_hello[auth.NONCE_LEN:ciphertext_start]
         ciphertext = server_hello[
-            auth.NONCE_LEN:auth.NONCE_LEN + kem.ct_size
+            ciphertext_start:ciphertext_start + kem.ct_size
         ]
         server_signature = server_hello[
-            auth.NONCE_LEN + kem.ct_size:
+            ciphertext_start + kem.ct_size:
         ]
 
-        # The transcript is built from the PINNED server key,
-        # never from a key supplied by the peer.
+        # The server only NAMES its key. The key itself comes from this
+        # client's trusted list, never from the peer.
+        server_entry = next(
+            (
+                entry for entry in offered
+                if bytes.fromhex(entry["key_id"]) == server_key_id
+            ),
+            None
+        )
+
+        if server_entry is None:
+            raise RuntimeError(
+                "Server authentication failed: the server used a key "
+                "that this client does not trust"
+            )
+
+        server_sig_pk = bytes.fromhex(server_entry["public_key"])
+        client_auth["server_public_key"] = server_sig_pk
+        client_auth["server_name"] = server_entry["name"]
+
         transcript = auth.build_transcript(
             client_nonce,
             server_nonce,
             public_key,
             ciphertext,
-            server_sig_pk
+            server_sig_pk,
+            client_key_ids
         )
 
         # Verify BEFORE decapsulating or using anything else.
@@ -744,7 +803,10 @@ def send_files(
     on_file_result: Callable[[dict], None] | None = None,
     on_progress: Callable[[dict], None] | None = None,
     identity: str = DEFAULT_IDENTITY,
-    trusted_server_key: str | os.PathLike | None = None
+    passphrase: str | None = None,
+    keys_dir: str | os.PathLike | None = None,
+    trusted_servers_dir: str | os.PathLike | None = None,
+    key_id: str | None = None
 ) -> dict:
     """
     Send one or more files (including multi-GB files) over a single TCP
@@ -926,8 +988,10 @@ def send_files(
         }
 
     # Load keys before any network activity.
-    client_auth = load_client_auth(identity, trusted_server_key)
-    server_sig_pk = client_auth["server_public_key"]
+    client_auth = load_client_auth(
+        identity, passphrase, keys_dir, trusted_servers_dir, key_id
+    )
+    passphrase = None
     client_sig_pk = client_auth["public_key"]
     client_sig_sk = client_auth["secret_key"]
 
@@ -943,6 +1007,7 @@ def send_files(
         client_auth,
         timeout=timeout
     )
+    server_sig_pk = client_auth["server_public_key"]
 
     aes = AESGCM(aes_key)
 
@@ -1367,6 +1432,7 @@ def send_files(
                         "status": "SUCCESS",
                         **validated,
                         "ml_dsa": auth.DSA.p.name,
+                        "server_name": client_auth["server_name"],
                         "server_key_fingerprint": auth.fingerprint(
                             server_sig_pk
                         ),
@@ -1569,7 +1635,10 @@ def send_file(
     host: str = HOST,
     port: int = PORT,
     identity: str = DEFAULT_IDENTITY,
-    trusted_server_key: str | os.PathLike | None = None,
+    passphrase: str | None = None,
+    keys_dir: str | os.PathLike | None = None,
+    trusted_servers_dir: str | os.PathLike | None = None,
+    key_id: str | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     timeout: float = SOCKET_TIMEOUT,
     on_progress: Callable[[dict], None] | None = None
@@ -1607,7 +1676,10 @@ def send_file(
         timeout=timeout,
         on_progress=on_progress,
         identity=identity,
-        trusted_server_key=trusted_server_key
+        passphrase=passphrase,
+        keys_dir=keys_dir,
+        trusted_servers_dir=trusted_servers_dir,
+        key_id=key_id
     )
 
     item = batch_result["results"][0]
@@ -1629,6 +1701,7 @@ def send_file(
         "signature_saved": item["signature_saved"],
         "signature_path": item["signature_path"],
         "ml_dsa": item["ml_dsa"],
+        "server_name": item["server_name"],
         "server_key_fingerprint": item["server_key_fingerprint"],
         "client_key_fingerprint": item["client_key_fingerprint"],
         "file_signature_bytes": item["file_signature_bytes"],
